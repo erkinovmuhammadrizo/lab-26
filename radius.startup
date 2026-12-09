@@ -1,0 +1,148 @@
+#!/bin/bash
+# ==========================================================
+# RADIUS (FreeRADIUS + MariaDB на хосте) - автозапуск
+# ==========================================================
+
+LOG=/tmp/radius-startup.log
+exec >>"$LOG" 2>&1
+echo "===== $(date) radius.startup ====="
+
+CONF=/etc/freeradius/3.0
+SAVE=/shared/radius
+DB_HOST=172.17.0.1
+DB_PORT=3306
+
+# 1. Сеть: линк к switch (eth0 = R)
+ip link set eth0 up
+ip addr replace 10.34.50.2/24 dev eth0
+
+# 2. NAS-клиент (switch / hostapd)
+if ! grep -q 'client kathara_ovs_nac {' "$CONF/clients.conf"; then
+cat >> "$CONF/clients.conf" <<'EOF'
+
+client kathara_ovs_nac {
+    ipaddr = 10.34.50.1
+    secret = ReplaceWithStrongLabSecret2026
+    shortname = kathara-nac
+}
+EOF
+fi
+
+# 3. Удалить локального пользователя (авторизация только через SQL)
+sed -i '/^nacstudent Cleartext-Password/d' "$CONF/mods-config/files/authorize"
+
+# 3b. Закомментировать files в authorize секции (только SQL)
+sed -i '/^[[:space:]]*files$/s/^/#/' "$CONF/sites-available/default"
+sed -i '/^[[:space:]]*files$/s/^/#/' "$CONF/sites-available/inner-tunnel"
+
+# 4. Восстановить SQL конфиг
+if [ -f "$SAVE/sql" ]; then
+    cp "$SAVE/sql"          "$CONF/mods-available/sql"
+    cp "$SAVE/default"      "$CONF/sites-available/default"
+    cp "$SAVE/inner-tunnel" "$CONF/sites-available/inner-tunnel"
+    ln -sf ../mods-available/sql "$CONF/mods-enabled/sql"
+    chown root:freerad "$CONF/mods-available/sql" "$CONF/sites-available/default" "$CONF/sites-available/inner-tunnel"
+    chmod 640          "$CONF/mods-available/sql" "$CONF/sites-available/default" "$CONF/sites-available/inner-tunnel"
+    echo "SQL config restored from $SAVE"
+else
+    echo "WARNING: $SAVE/sql not found - SQL not enabled"
+fi
+
+# 4a. Закомментировать files (только SQL)
+sed -i 's/^\([[:space:]]*\)files$/\1#files/' "$CONF/sites-available/default"
+sed -i 's/^\([[:space:]]*\)files$/\1#files/' "$CONF/sites-available/inner-tunnel"
+
+# === 5. CA и сертификаты для EAP-TLS 1.3 ===
+mkdir -p "$CONF/certs"
+
+openssl req -x509 -newkey rsa:3072 -nodes \
+  -keyout "$CONF/certs/ca.key" \
+  -out "$CONF/certs/ca.pem" \
+  -days 365 -sha384 \
+  -subj "/CN=Banking-RADIUS-CA" 2>/dev/null
+
+openssl req -newkey rsa:3072 -nodes \
+  -keyout "$CONF/certs/server.key" \
+  -out "$CONF/certs/server.csr" \
+  -sha384 -subj "/CN=radius.kathara.lab" 2>/dev/null
+
+openssl x509 -req \
+  -in "$CONF/certs/server.csr" \
+  -CA "$CONF/certs/ca.pem" \
+  -CAkey "$CONF/certs/ca.key" \
+  -CAcreateserial -days 365 -sha384 \
+  -out "$CONF/certs/server.pem" 2>/dev/null
+
+openssl req -newkey rsa:3072 -nodes \
+  -keyout "$CONF/certs/client.key" \
+  -out "$CONF/certs/client.csr" \
+  -sha384 -subj "/CN=nacclient" 2>/dev/null
+
+openssl x509 -req \
+  -in "$CONF/certs/client.csr" \
+  -CA "$CONF/certs/ca.pem" \
+  -CAkey "$CONF/certs/ca.key" \
+  -CAcreateserial -days 365 -sha384 \
+  -out "$CONF/certs/client.pem" 2>/dev/null
+
+cp "$CONF/certs/ca.pem"     /shared/radius-ca.pem
+cp "$CONF/certs/client.key" /shared/radius-client.key
+cp "$CONF/certs/client.pem" /shared/radius-client.pem
+chown root:freerad "$CONF/certs"/*
+chmod 640 "$CONF/certs"/*.key
+
+# === 6. EAP-TLS 1.3 конфиг ===
+cat > "$CONF/mods-available/eap" <<'EAPCONF'
+eap {
+    default_eap_type = tls
+    timer_expire = 60
+    ignore_unknown_eap_types = no
+    cisco_accounting_username_bug = no
+    max_sessions = ${max_requests}
+
+    tls-config tls-common {
+        certificate_file = /etc/freeradius/3.0/certs/server.pem
+        private_key_file = /etc/freeradius/3.0/certs/server.key
+        ca_file = /etc/freeradius/3.0/certs/ca.pem
+
+        tls_min_version = "1.3"
+        tls_max_version = "1.3"
+
+        cipher_list = "DEFAULT"
+        cipher_server_preference = no
+        ecdh_curve = "X25519"
+
+        cache {
+            enable = no
+        }
+    }
+
+    tls {
+        tls = tls-common
+    }
+}
+EAPCONF
+chown root:freerad "$CONF/mods-available/eap"
+chmod 640 "$CONF/mods-available/eap"
+ln -sfn ../mods-available/eap "$CONF/mods-enabled/eap"
+
+# 7. Ждём MariaDB (до 60 секунд)
+for i in $(seq 1 30); do
+    if (echo > /dev/tcp/$DB_HOST/$DB_PORT) 2>/dev/null; then
+        echo "MariaDB $DB_HOST:$DB_PORT is reachable"
+        break
+    fi
+    echo "Waiting for MariaDB ($i/30)..."
+    sleep 2
+done
+
+# 8. Запуск FreeRADIUS
+pkill -x freeradius 2>/dev/null
+sleep 1
+if freeradius -XC >/tmp/freeradius-check.log 2>&1; then
+    freeradius
+    sleep 1
+    pgrep -x freeradius >/dev/null && echo "FreeRADIUS started (EAP-TLS 1.3)" || echo "ERROR: FreeRADIUS exited"
+else
+    echo "ERROR: config check failed, see /tmp/freeradius-check.log"
+fi
