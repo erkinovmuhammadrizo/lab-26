@@ -167,7 +167,7 @@ sql {
 	server = "172.17.0.1"
 	port = 3306
 	login = "radius"
-	password = "ae2b7a0e28e1a1cee392092bb9ebc1dc3c71236c6fcbb9b0"
+	password = "<SQL_PASSWORD>"
 
 	# Connection info for Mongo
 	# Authentication Without SSL
